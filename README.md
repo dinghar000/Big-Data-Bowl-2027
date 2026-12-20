@@ -7,7 +7,7 @@ You are challenged to build an analytical framework that uncovers non-obvious, a
 
 
 Edge Rushers: 
-1. Short Hoop Drill
+To what extent can edge rushers compensate for deficiencies in certain athletic traits through exceptional performance in others, and how do these trade-offs predict NFL pass-rushing success?
 
 
 
