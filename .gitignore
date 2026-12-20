@@ -1,0 +1,15 @@
+.Rproj.user
+.Rhistory
+.RData
+.Ruserdata
+
+# NFL datasets
+data/
+*.csv
+*.zip
+
+# Mac system files
+.DS_Store
+
+# Credentials
+.Renviron
