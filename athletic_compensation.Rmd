@@ -161,12 +161,12 @@ example_player <- hoop_tracking %>%
 
 # Select one drill attempt and order by time
 example_attempt <- example_player %>%
-  filter(
-    event_id == first(event_id),
-    attempt == first(attempt)
-  ) %>%
+  filter(event_id == first(event_id), attempt == first(attempt)) %>%
   arrange(time)
 
+player_name <- players %>%
+  filter(nfl_id == first(example_attempt$nfl_id)) %>%
+  pull(display_name)
 ggplot(example_attempt, aes(x = x, y = y)) +
   geom_path(color = "steelblue", linewidth = 1.2) +
   geom_point(aes(color = s), size = 2) +
@@ -174,7 +174,7 @@ ggplot(example_attempt, aes(x = x, y = y)) +
   coord_equal() +
   labs(
     title = "Edge Rusher Hoop Drill Trajectory",
-    subtitle = "Individual player attempt",
+    subtitle = paste("Player:", player_name),
     x = "X Position (yards)",
     y = "Y Position (yards)",
     color = "Speed"
