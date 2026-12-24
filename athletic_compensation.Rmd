@@ -1,0 +1,190 @@
+---
+title: "Big Data Bowl 2027"
+author: "Harry"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, error = FALSE)
+```
+
+## Load Libraries
+
+```{r}
+library(tidyverse)
+library(dplyr)
+library(ggplot2)
+```
+
+## Import Datasets
+
+```{r}
+combine_results <- read_csv("data/combine_results.csv")
+
+players <- read_csv("data/players.csv")
+
+career_success <- read_csv("data/player_career_successes.csv")
+
+combine_tracking <- read_csv("data/combine_tracking.csv")
+```
+
+## Examine Dataset Variables
+
+```{r}
+colnames(combine_results)
+colnames(players)
+colnames(career_success)
+colnames(combine_tracking)
+```
+
+## Separate the Potential Edge Rushers
+
+```{r}
+# Examine available position classifications
+combine_results %>%
+  count(combine_position, sort = TRUE) %>%
+  print(n = Inf)
+
+players %>%
+  count(nfl_position, sort = TRUE) %>%
+  print(n = Inf)
+
+# Filter for defensive ends and outside linebackers
+edge_players <- players %>%
+  filter(nfl_position %in% c("DE", "OLB"))
+
+# Join player information with traditional combine results
+edge_combine <- edge_players %>%
+  inner_join(combine_results, by = c("nfl_id", "draft_year"))
+
+# Add NFL career success statistics
+edge_data <- edge_combine %>%
+  left_join(career_success, by = "nfl_id")
+
+# Verify the combined dataset
+dim(edge_data)
+
+edge_data %>%
+  count(nfl_position)
+
+colnames(edge_data)
+```
+
+## Quick Data Cleaning and Validation
+
+```{r}
+# Check for duplicate players
+edge_data %>%
+  summarise(
+    total_rows = n(),
+    unique_players = n_distinct(nfl_id)
+  )
+
+edge_data %>%
+  summarise(across(everything(), ~sum(is.na(.)))) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "variable",
+    values_to = "missing"
+  ) %>%
+  arrange(desc(missing)) %>%
+  print(n = Inf)
+
+edge_data %>%
+  count(draft_year)
+```
+
+## Edge Rusher Combine Tracking Data
+
+```{r}
+# Retain tracking observations for potential edge rushers
+edge_tracking <- combine_tracking %>%
+  semi_join(edge_data, by = c("nfl_id", "draft_year")) %>%
+  filter(entity_type == "PLAYER")
+
+drill_participation <- edge_tracking %>%
+  group_by(drill_name) %>%
+  summarise(
+    players = n_distinct(nfl_id),
+    observations = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(players))
+
+drill_participation %>%
+  print(n = Inf)
+```
+
+
+
+
+
+# Agility Analysis
+
+### Hoop Drill Analysis
+
+```{r}
+# Isolate tracking observations from the hoop drill
+hoop_tracking <- edge_tracking %>%
+  filter(drill_name == "RUN_THE_HOOP_DRILL")
+
+hoop_tracking %>%
+  summarise(
+    players = n_distinct(nfl_id),
+    observations = n()
+  )
+
+colnames(hoop_tracking)
+
+head(hoop_tracking)
+```
+
+### Hoop Drill Attempts
+
+```{r}
+# Determine how many attempts each player performed
+hoop_attempts <- hoop_tracking %>%
+  group_by(nfl_id, draft_year) %>%
+  summarise(
+    attempts = n_distinct(event_id, attempt),
+    observations = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(attempts))
+
+hoop_attempts
+
+# Select one player
+example_player <- hoop_tracking %>%
+  filter(nfl_id == first(nfl_id))
+
+# Select one drill attempt and order by time
+example_attempt <- example_player %>%
+  filter(
+    event_id == first(event_id),
+    attempt == first(attempt)
+  ) %>%
+  arrange(time)
+
+ggplot(example_attempt, aes(x = x, y = y)) +
+  geom_path(color = "steelblue", linewidth = 1.2) +
+  geom_point(aes(color = s), size = 2) +
+  scale_color_viridis_c() +
+  coord_equal() +
+  labs(
+    title = "Edge Rusher Hoop Drill Trajectory",
+    subtitle = "Individual player attempt",
+    x = "X Position (yards)",
+    y = "Y Position (yards)",
+    color = "Speed"
+  ) +
+  theme_minimal()
+```
+
+# Acceleration Analysis
+
+
+
+
+# Speed Analysis
