@@ -181,6 +181,301 @@ ggplot(example_attempt, aes(x = x, y = y)) +
   ) +
   theme_minimal()
 ```
+```{r}
+hoop_tracking %>% 
+  select(nfl_id, time, attempt, x, y, s, a, dir) %>% 
+  head(20)
+summary(hoop_tracking$dir)
+
+# Calculate directional changes for every hoop drill attempt
+hoop_direction <- hoop_tracking %>%
+  group_by(nfl_id, draft_year, event_id, attempt) %>%
+  arrange(time, .by_group = TRUE) %>%
+  mutate(
+    previous_dir = lag(dir),
+    raw_change = abs(dir - previous_dir),
+    direction_change = pmin(raw_change, 360 - raw_change)
+  ) %>%
+  ungroup()
+
+summary(hoop_direction$direction_change)
+
+sum(hoop_attempts$attempts)
+
+summary(hoop_direction$direction_change)
+
+class(hoop_direction$time)
+
+# Calculate time between consecutive observations
+hoop_direction <- hoop_direction %>%
+  group_by(nfl_id, draft_year, event_id, attempt) %>%
+  arrange(time, .by_group = TRUE) %>%
+  mutate(
+    time_diff = as.numeric(
+      difftime(time, lag(time), units = "secs")
+    )
+  ) %>%
+  ungroup()
+
+summary(hoop_direction$time_diff)
+
+# Calculate angular velocity in degrees per second
+hoop_direction <- hoop_direction %>%
+  mutate(
+    angular_velocity = direction_change / time_diff
+  )
+
+summary(hoop_direction$angular_velocity)
+
+ggplot(hoop_direction, aes(x = s, y = angular_velocity)) +
+  geom_point(alpha = 0.3, color = "steelblue", na.rm = TRUE) +
+  labs(
+    title = "Speed vs. Angular Velocity",
+    subtitle = "All edge rusher hoop drill attempts",
+    x = "Speed (yards/second)",
+    y = "Angular Velocity (degrees/second)"
+  ) +
+  theme_minimal()
+
+# Isolate directional changes during active movement
+hoop_active <- hoop_direction %>%
+  filter(s >= 2, !is.na(angular_velocity))
+
+ggplot(hoop_active, aes(x = s, y = angular_velocity)) +
+  geom_point(alpha = 0.3, color = "steelblue", na.rm = TRUE) +
+  labs(
+    title = "Speed vs. Angular Velocity",
+    subtitle = "Observations with speed of at least 2 yards/second",,
+    x = "Speed (yards/second)",
+    y = "Angular Velocity (degrees/second)"
+  ) +
+  theme_minimal()
+
+```
+### Hoop Drill Turning Mechanics
+```{r}
+# Smooth angular velocity within each drill attempt
+hoop_smoothed <- hoop_direction %>%
+  group_by(nfl_id, draft_year, event_id, attempt) %>%
+  arrange(time, .by_group = TRUE) %>%
+  mutate(
+    angular_velocity_smooth = zoo::rollmedian(
+      angular_velocity,
+      k = 3,
+      fill = NA,
+      align = "center"
+    )
+  ) %>%
+  ungroup()
+
+# Calculate turning mechanics using smoothed angular velocity
+hoop_smoothed <- hoop_smoothed %>%
+  mutate(
+    angular_velocity_rad_smooth =
+      angular_velocity_smooth * pi / 180,
+
+    turning_radius_smooth = if_else(
+      angular_velocity_rad_smooth > 0,
+      s / angular_velocity_rad_smooth,
+      NA_real_
+    ),
+
+    lateral_acceleration_smooth =
+      s * angular_velocity_rad_smooth,
+
+    # Classify turning during active movement
+    is_turning_smooth = case_when(
+      is.na(turning_radius_smooth) | is.na(s) ~ NA,
+      s < 2 ~ FALSE,
+      TRUE ~ turning_radius_smooth <= 5
+    )
+  )
+```
+
+### Hoop Drill Turning Segments
+```{r}
+# Identify continuous turning segments within each attempt
+hoop_segments <- hoop_smoothed %>%
+  group_by(nfl_id, draft_year, event_id, attempt) %>%
+  arrange(time, .by_group = TRUE) %>%
+  mutate(
+    turning = coalesce(is_turning_smooth, FALSE),
+
+    new_turn = turning & !lag(turning, default = FALSE),
+
+    turn_id = cumsum(new_turn),
+
+    turn_id = if_else(turning, turn_id, NA_integer_)
+  ) %>%
+  ungroup()
+
+# Summarize each detected turning segment
+hoop_turn_summary <- hoop_segments %>%
+  filter(!is.na(turn_id)) %>%
+  group_by(nfl_id, draft_year, event_id, attempt, turn_id) %>%
+  summarise(
+    observations = n(),
+
+    duration = as.numeric(
+      difftime(max(time), min(time), units = "secs")
+    ),
+
+    total_direction_change = sum(
+      direction_change, na.rm = TRUE
+    ),
+
+    mean_speed = mean(s, na.rm = TRUE),
+
+    median_radius = median(
+      turning_radius_smooth, na.rm = TRUE
+    ),
+
+    mean_lateral_acceleration = mean(
+      lateral_acceleration_smooth, na.rm = TRUE
+    ),
+
+    .groups = "drop"
+  )
+```
+
+### Hoop Drill Turning Visualization
+```{r}
+# Select an example player's turning segments
+example_segments <- hoop_segments %>%
+  filter(
+    nfl_id == first(example_attempt$nfl_id),
+    draft_year == first(example_attempt$draft_year),
+    event_id == first(example_attempt$event_id),
+    attempt == first(example_attempt$attempt)
+  ) %>%
+  arrange(time)
+
+# Visualize individual turning segments
+ggplot(example_segments, aes(x = x, y = y)) +
+  geom_path(color = "gray70") +
+  geom_point(aes(color = factor(turn_id)), size = 3) +
+  scale_color_viridis_d(na.value = "gray70") +
+  coord_equal() +
+  labs(
+    title = "Individual Hoop Drill Turning Segments",
+    subtitle = paste("Player:", player_name),
+    x = "X Position (yards)",
+    y = "Y Position (yards)",
+    color = "Turn ID"
+  ) +
+  theme_minimal()
+```
+
+### Hoop Drill Agility Metrics
+```{r}
+# Calculate agility metrics for each drill attempt
+hoop_agility_attempts <- hoop_segments %>%
+  filter(s >= 2, !is.na(is_turning_smooth)) %>%
+  group_by(nfl_id, draft_year, event_id, attempt) %>%
+  summarise(
+    turning_speed = mean(s[turning]),
+
+    straight_speed = mean(s[!turning]),
+
+    median_turning_radius = median(
+      turning_radius_smooth[turning]
+    ),
+
+    mean_lateral_acceleration = mean(
+      lateral_acceleration_smooth[turning]
+    ),
+
+    speed_retention = turning_speed / straight_speed,
+
+    .groups = "drop"
+  )
+
+# Aggregate agility metrics for each player
+hoop_agility <- hoop_agility_attempts %>%
+  group_by(nfl_id, draft_year) %>%
+  summarise(
+    attempts = n(),
+
+    across(
+      c(
+        turning_speed,
+        median_turning_radius,
+        mean_lateral_acceleration,
+        speed_retention
+      ),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+
+    .groups = "drop"
+  ) %>%
+  left_join(
+    players %>% select(nfl_id, draft_year, display_name),
+    by = c("nfl_id", "draft_year")
+  ) %>%
+  relocate(display_name)
+
+View(hoop_agility)
+```
+
+### Hoop Drill Score Calculations
+```{r}
+# Standardize agility metrics and construct a composite score
+hoop_scores <- hoop_agility %>%
+  filter(
+    if_all(
+      c(turning_speed, median_turning_radius,
+        mean_lateral_acceleration, speed_retention),
+      is.finite
+    )
+  ) %>%
+  mutate(
+    z_speed = as.numeric(scale(turning_speed)),
+
+    z_radius = -as.numeric(scale(median_turning_radius)),
+
+    z_lateral = as.numeric(scale(mean_lateral_acceleration)),
+
+    z_retention = as.numeric(scale(speed_retention)),
+
+    # Combine standardized metrics
+    hoop_composite = (
+      z_speed + z_radius + z_lateral + z_retention
+    ) / 4,
+
+    # Convert composite score to a 0-100 percentile scale
+    hoop_score = percent_rank(hoop_composite) * 100
+  ) %>%
+  arrange(desc(hoop_score)) %>%
+  mutate(rank = min_rank(desc(hoop_score))) %>%
+  relocate(rank, display_name, hoop_score)
+
+View(hoop_scores)
+
+hoop_scores %>%
+  slice_head(n = 15) %>%
+  ggplot(aes(
+    x = reorder(display_name, hoop_score),
+    y = hoop_score
+  )) +
+  geom_col(fill = "steelblue") +
+  geom_text(
+    aes(label = round(hoop_score, 1)),
+    hjust = -0.2
+  ) +
+  coord_flip() +
+  scale_y_continuous(limits = c(0, 110)) +
+  labs(
+    title = "Top 15 Edge Rushers in Hoop Drill Agility",
+    subtitle = "Composite score based on four movement metrics",
+    x = NULL,
+    y = "Hoop Drill Agility Percentile"
+  ) +
+  theme_minimal()
+```
+
+
+
+
 
 # Acceleration Analysis
 
