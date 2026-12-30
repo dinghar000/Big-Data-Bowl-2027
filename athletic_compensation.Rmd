@@ -474,7 +474,180 @@ hoop_scores %>%
 ```
 
 
+### Four Bag Agility Drill
+### Extract Four Bag Tracking Data
+```{r}
+bag_tracking <- edge_tracking %>%
+  filter(str_detect(drill_name, "FOUR_BAG"))
 
+bag_tracking %>%
+  group_by(drill_name) %>%
+  summarise(players = n_distinct(nfl_id),
+    attempts = n_distinct(nfl_id, draft_year, event_id, attempt),
+    observations = n(),
+    .groups = "drop")
+```
+### Four Bag Detect Directional Change
+```{r}
+bag_segments <- bag_tracking %>%
+  filter(drill_name == "FOUR_BAG_AGILITY_DRILL") %>%
+  group_by(nfl_id, draft_year, event_id, attempt) %>%
+  arrange(time, .by_group = TRUE) %>%
+  mutate(# Account for direction wrapping around 360 degrees
+    raw_change = abs(dir - lag(dir)),
+    direction_change = pmin(raw_change, 360 - raw_change),
+    time_diff = as.numeric(difftime(time, lag(time), units = "secs")),
+
+    # Calculate and smooth angular velocity
+    angular_velocity = if_else(
+      time_diff > 0, direction_change / time_diff, NA_real_),
+    angular_velocity_smooth = zoo::rollmedian(
+      angular_velocity, k = 3, fill = NA, align = "center"),
+
+    # Detect continuous cutting segments
+    cutting = coalesce(s >= 1 & angular_velocity_smooth >= 90, FALSE),
+    new_cut = cutting & !lag(cutting, default = FALSE),
+    cut_id = if_else(cutting, cumsum(new_cut), NA_integer_)) %>%
+  ungroup()
+```
+### Four Bag Identify Primary Cuts
+```{r}
+# Summarize detected cutting segments
+bag_cut_summary <- bag_segments %>%
+  filter(!is.na(cut_id)) %>%
+  group_by(nfl_id, draft_year, event_id, attempt, cut_id) %>%
+  summarise(
+    total_direction_change = sum(angular_velocity_smooth * time_diff),
+    mean_x = mean(x),
+    mean_y = mean(y),
+    .groups = "drop"
+  )
+
+# Select one primary cut from each spatial region
+bag_primary_cuts <- bag_cut_summary %>%
+  mutate(
+    cut_region = case_when(
+      mean_x < 43.5 & mean_y >= 28 ~ "left",
+      mean_x >= 43.5 & mean_y >= 27.5 ~ "right",
+      TRUE ~ NA_character_)) %>%
+  filter(!is.na(cut_region)) %>%
+  group_by(nfl_id, draft_year, event_id, attempt, cut_region) %>%
+  slice_max(total_direction_change, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+# Verify that each player has two primary cuts
+bag_segments %>%
+  distinct(nfl_id, draft_year) %>%
+  left_join(bag_primary_cuts %>%
+      count(nfl_id, draft_year, name = "primary_cuts"),
+    by = c("nfl_id", "draft_year")) %>%
+  mutate(primary_cuts = replace_na(primary_cuts, 0)) %>%
+  count(primary_cuts, name = "players")
+```
+### Four Bag Calculate Cutting Mechanics
+```{r}
+# Calculate speed changes before and after each observation
+bag_mechanics <- bag_segments %>%
+  group_by(nfl_id, draft_year, event_id, attempt) %>%
+  arrange(time, .by_group = TRUE) %>%
+  mutate(pre_cut_deceleration = (lag(s, 3) - s) /
+      as.numeric(difftime(time, lag(time, 3), units = "secs")),
+
+    post_cut_acceleration = (lead(s, 3) - s) /
+      as.numeric(difftime(lead(time, 3), time, units = "secs"))) %>%
+  ungroup()
+
+# Calculate movement metrics for each primary cut
+bag_cut_metrics <- bag_mechanics %>%
+  inner_join(bag_primary_cuts %>%
+      select(nfl_id, draft_year, event_id, attempt, cut_id, cut_region),
+    by = c("nfl_id", "draft_year", "event_id", "attempt", "cut_id")) %>%
+  group_by(nfl_id, draft_year, event_id, attempt, cut_id, cut_region) %>%
+  arrange(time, .by_group = TRUE) %>%
+  summarise(cutting_speed = mean(s, na.rm = TRUE),
+    braking_ability = first(pre_cut_deceleration),
+    reacceleration = last(post_cut_acceleration),
+    cut_duration = sum(time_diff, na.rm = TRUE),
+    cut_angle = sum(angular_velocity_smooth * time_diff, na.rm = TRUE),
+
+    # Normalize transition duration to a 90-degree cut
+    transition_time = cut_duration * 90 / cut_angle,
+    .groups = "drop")
+```
+
+### Four Bag Player Level Agility Metrics
+```{r}
+bag_agility <- bag_cut_metrics %>%
+  group_by(nfl_id, draft_year) %>%
+  summarise(cuts = n(),
+    across(
+      c(cutting_speed, braking_ability, reacceleration, transition_time),
+      mean),
+    .groups = "drop") %>%
+  left_join(players %>% select(nfl_id, draft_year, display_name),
+    by = c("nfl_id", "draft_year")) %>%
+  relocate(display_name)
+
+summary(bag_agility)
+
+# Examine correlations between agility metrics
+bag_metrics <- bag_agility %>%
+  select(cutting_speed, braking_ability, reacceleration, transition_time)
+
+bag_correlations <- cor(bag_metrics, use = "pairwise.complete.obs")
+
+round(bag_correlations, 2)
+```
+### Four Bag Change of Direction Composite Score
+```{r}
+bag_scores <- bag_agility %>%
+  filter(if_all(c(cutting_speed, reacceleration, transition_time), is.finite)) %>%
+  mutate(z_cutting_speed = as.numeric(scale(cutting_speed)),
+    z_reacceleration = as.numeric(scale(reacceleration)),
+    z_transition = -as.numeric(scale(transition_time)),
+
+    bag_composite = (z_cutting_speed + z_reacceleration + z_transition) / 3,
+    bag_score = percent_rank(bag_composite) * 100,
+    rank = min_rank(desc(bag_score))) %>%
+  arrange(rank) %>%
+  relocate(rank, display_name, bag_score)
+
+View(bag_scores)
+
+bag_scores %>%
+  slice_head(n = 15) %>%
+  ggplot(aes(x = reorder(display_name, bag_score), y = bag_score)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(title = "Top 15 Edge Rushers in Change-of-Direction Ability",
+    subtitle = "Four Bag Agility Drill Composite Score",
+    x = NULL,
+    y = "Change-of-Direction Percentile") +
+  theme_minimal()
+```
+### Four Bag Comparison to Short Hoop 
+```{r}
+# Combine Hoop and Four Bag scores
+agility_comparison <- hoop_scores %>%
+  select(nfl_id, draft_year, display_name, hoop_score, hoop_composite) %>%
+  inner_join(bag_scores %>%
+      select(nfl_id, draft_year, bag_score, bag_composite),
+    by = c("nfl_id", "draft_year"))
+
+# Compare the two composite scores
+cor(agility_comparison$hoop_composite, agility_comparison$bag_composite)
+
+# Visualize contrasting athletic profiles
+ggplot(agility_comparison, aes(x = hoop_score, y = bag_score)) +
+  geom_vline(xintercept = 50, linetype = "dashed") +
+  geom_hline(yintercept = 50, linetype = "dashed") +
+  geom_point(color = "steelblue", size = 3) +
+  ggrepel::geom_text_repel(aes(label = display_name), size = 2.5) +
+  labs(title = "Bending vs. Change-of-Direction Ability",
+    x = "Bending Percentile",
+    y = "Change-of-Direction Percentile") +
+  theme_minimal()
+```
 
 
 # Acceleration Analysis
