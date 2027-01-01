@@ -3,6 +3,8 @@ title: "Big Data Bowl 2027"
 author: "Harry"
 date: "`r Sys.Date()`"
 output: html_document
+editor_options: 
+  chunk_output_type: inline
 ---
 
 ```{r setup, include=FALSE}
@@ -182,9 +184,123 @@ ggplot(example_attempt, aes(x = x, y = y)) +
   theme_minimal()
 ```
 
-# Acceleration Analysis
+# Acceleration Analysis and Speed Analysis
+
+## 40-Yard Dash Analysis
+
+```{r}
+forty_tracking <- edge_tracking %>%
+  filter(drill_name == "FORTY_YARD_DASH")
+
+#Note that only 52/66 of players participated in the forty yard dash 
+forty_tracking %>%
+  summarize(
+    players = n_distinct(nfl_id),
+    observations = n()
+)
+  
+
+#Players are allowed two attempts to run the forty of which the best (fastest) time is taken. Players can also skip their second attempt if they so chooose
+forty_attempts <- forty_tracking %>%
+  group_by(nfl_id, draft_year) %>%
+  summarize(
+    attempts = n_distinct(event_id),
+    observations = n(),
+    .groups = "drop"
+  ) %>%
+  left_join(
+    edge_players %>% select(nfl_id, display_name),
+    by = "nfl_id"
+  )
+
+forty_attempts
+
+
+ex_player_name <- "Lukas Van Ness"
+ex_player_id <- forty_attempts %>%
+  filter(display_name == ex_player_name) %>%
+  pull(nfl_id)
+  
+ex_player_forty_tracking <- forty_tracking %>%
+  filter(nfl_id == ex_player_id) %>%
+  group_by(event_id) %>%
+  select(-c(draft_year, entity_type, drill_type, drill_name))
+
+ex_player_forty_tracking <- ex_player_forty_tracking %>%
+  group_by(attempt) %>%
+  mutate(seconds = (row_number() - 1) / 10) %>%
+  ungroup()
+
+ex_player_forty_tracking
+
+ex_player_forty_metrics <- ex_player_forty_tracking %>%
+  group_by(attempt) %>%
+  summarize(
+    peak_acceleration = max(a),
+    avg_first_second_acceleration = mean(head(a, 10)),
+    speed_after_first_second = s[11]
+    )
+  
+ex_player_forty_metrics
+
+ggplot(ex_player_forty_tracking, aes(x = seconds, y = a)) +
+  geom_line(color = "steelblue", linewidth = 1.2) +
+  geom_point(color = "steelblue", size = 2) +
+ # scale_y_continuous(breaks = 0:6, limits = c(0, 6)) +
+  facet_wrap(
+    ~ attempt,
+    ncol = 1,
+    labeller = as_labeller(function(x) paste("Attempt", x))
+    ) +
+  labs(
+    title = "40-Yard Dash",
+    subtitle = paste("Player: ", ex_player_name),
+    x = "Time (Seconds)",
+    y = "Acceleration (Yards/s^2)"
+  ) +
+  theme_minimal() +
+  theme(panel.spacing = unit(2, "lines"))
+
+
+ggplot(ex_player_forty_tracking, aes(x = seconds, y = s)) +
+  geom_line(color = "steelblue", linewidth = 1.2) +
+  geom_point(color = "steelblue", size = 2) +
+ # scale_y_continuous(breaks = 0:6, limits = c(0, 6)) +
+  facet_wrap(
+    ~ attempt,
+    ncol = 1,
+    labeller = as_labeller(function(x) paste("Attempt", x))
+    ) +
+  labs(
+    title = "40-Yard Dash",
+    subtitle = paste("Player: ", ex_player_name),
+    x = "Time (Seconds)",
+    y = "Speed (Yards/s^2)"
+  ) +
+  theme_minimal() +
+  theme(panel.spacing = unit(2, "lines"))
 
 
 
 
-# Speed Analysis
+
+forty_metrics <- forty_tracking %>%
+  group_by(event_id, nfl_id, attempt) %>%
+  summarize(
+    peak_acceleration = max(a),
+    avg_first_second_acceleration = mean(head(a, 10)),
+    speed_after_first_second = s[11],
+    .groups = "drop"
+  ) %>%
+  left_join(
+    edge_players %>% distinct(nfl_id, display_name),
+    by = "nfl_id"
+  ) %>%  
+  left_join(
+    career_success %>% distinct(nfl_id, career_defensive_snaps),
+    by = "nfl_id"
+  ) 
+  
+  
+
+```
