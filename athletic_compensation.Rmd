@@ -648,7 +648,22 @@ ggplot(agility_comparison, aes(x = hoop_score, y = bag_score)) +
     y = "Change-of-Direction Percentile") +
   theme_minimal()
 ```
+### Front Start Wave and Lateral Reaction Drill
+```{r wave-data}
+# Extract all Wave Drill variations
+wave_tracking <- edge_tracking %>%
+  filter(str_detect(drill_name, "WAVE"))
 
+# Compare drill participation
+wave_tracking %>%
+  group_by(drill_name) %>%
+  summarise(
+    players = n_distinct(nfl_id),
+    attempts = n_distinct(nfl_id, draft_year, event_id, attempt),
+    observations = n(),
+    .groups = "drop"
+  )
+```
 
 # Acceleration Analysis
 
