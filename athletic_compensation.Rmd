@@ -183,6 +183,799 @@ ggplot(example_attempt, aes(x = x, y = y)) +
   ) +
   theme_minimal()
 ```
+```{r}
+hoop_tracking %>% 
+  select(nfl_id, time, attempt, x, y, s, a, dir) %>% 
+  head(20)
+summary(hoop_tracking$dir)
+
+# Calculate directional changes for every hoop drill attempt
+hoop_direction <- hoop_tracking %>%
+  group_by(nfl_id, draft_year, event_id, attempt) %>%
+  arrange(time, .by_group = TRUE) %>%
+  mutate(
+    previous_dir = lag(dir),
+    raw_change = abs(dir - previous_dir),
+    direction_change = pmin(raw_change, 360 - raw_change)
+  ) %>%
+  ungroup()
+
+summary(hoop_direction$direction_change)
+
+sum(hoop_attempts$attempts)
+
+summary(hoop_direction$direction_change)
+
+class(hoop_direction$time)
+
+# Calculate time between consecutive observations
+hoop_direction <- hoop_direction %>%
+  group_by(nfl_id, draft_year, event_id, attempt) %>%
+  arrange(time, .by_group = TRUE) %>%
+  mutate(
+    time_diff = as.numeric(
+      difftime(time, lag(time), units = "secs")
+    )
+  ) %>%
+  ungroup()
+
+summary(hoop_direction$time_diff)
+
+# Calculate angular velocity in degrees per second
+hoop_direction <- hoop_direction %>%
+  mutate(
+    angular_velocity = direction_change / time_diff
+  )
+
+summary(hoop_direction$angular_velocity)
+
+ggplot(hoop_direction, aes(x = s, y = angular_velocity)) +
+  geom_point(alpha = 0.3, color = "steelblue", na.rm = TRUE) +
+  labs(
+    title = "Speed vs. Angular Velocity",
+    subtitle = "All edge rusher hoop drill attempts",
+    x = "Speed (yards/second)",
+    y = "Angular Velocity (degrees/second)"
+  ) +
+  theme_minimal()
+
+# Isolate directional changes during active movement
+hoop_active <- hoop_direction %>%
+  filter(s >= 2, !is.na(angular_velocity))
+
+ggplot(hoop_active, aes(x = s, y = angular_velocity)) +
+  geom_point(alpha = 0.3, color = "steelblue", na.rm = TRUE) +
+  labs(
+    title = "Speed vs. Angular Velocity",
+    subtitle = "Observations with speed of at least 2 yards/second",,
+    x = "Speed (yards/second)",
+    y = "Angular Velocity (degrees/second)"
+  ) +
+  theme_minimal()
+
+```
+### Hoop Drill Turning Mechanics
+```{r}
+# Smooth angular velocity within each drill attempt
+hoop_smoothed <- hoop_direction %>%
+  group_by(nfl_id, draft_year, event_id, attempt) %>%
+  arrange(time, .by_group = TRUE) %>%
+  mutate(
+    angular_velocity_smooth = zoo::rollmedian(
+      angular_velocity,
+      k = 3,
+      fill = NA,
+      align = "center"
+    )
+  ) %>%
+  ungroup()
+
+# Calculate turning mechanics using smoothed angular velocity
+hoop_smoothed <- hoop_smoothed %>%
+  mutate(
+    angular_velocity_rad_smooth =
+      angular_velocity_smooth * pi / 180,
+
+    turning_radius_smooth = if_else(
+      angular_velocity_rad_smooth > 0,
+      s / angular_velocity_rad_smooth,
+      NA_real_
+    ),
+
+    lateral_acceleration_smooth =
+      s * angular_velocity_rad_smooth,
+
+    # Classify turning during active movement
+    is_turning_smooth = case_when(
+      is.na(turning_radius_smooth) | is.na(s) ~ NA,
+      s < 2 ~ FALSE,
+      TRUE ~ turning_radius_smooth <= 5
+    )
+  )
+```
+
+### Hoop Drill Turning Segments
+```{r}
+# Identify continuous turning segments within each attempt
+hoop_segments <- hoop_smoothed %>%
+  group_by(nfl_id, draft_year, event_id, attempt) %>%
+  arrange(time, .by_group = TRUE) %>%
+  mutate(
+    turning = coalesce(is_turning_smooth, FALSE),
+
+    new_turn = turning & !lag(turning, default = FALSE),
+
+    turn_id = cumsum(new_turn),
+
+    turn_id = if_else(turning, turn_id, NA_integer_)
+  ) %>%
+  ungroup()
+
+# Summarize each detected turning segment
+hoop_turn_summary <- hoop_segments %>%
+  filter(!is.na(turn_id)) %>%
+  group_by(nfl_id, draft_year, event_id, attempt, turn_id) %>%
+  summarise(
+    observations = n(),
+
+    duration = as.numeric(
+      difftime(max(time), min(time), units = "secs")
+    ),
+
+    total_direction_change = sum(
+      direction_change, na.rm = TRUE
+    ),
+
+    mean_speed = mean(s, na.rm = TRUE),
+
+    median_radius = median(
+      turning_radius_smooth, na.rm = TRUE
+    ),
+
+    mean_lateral_acceleration = mean(
+      lateral_acceleration_smooth, na.rm = TRUE
+    ),
+
+    .groups = "drop"
+  )
+```
+
+### Hoop Drill Turning Visualization
+```{r}
+# Select an example player's turning segments
+example_segments <- hoop_segments %>%
+  filter(
+    nfl_id == first(example_attempt$nfl_id),
+    draft_year == first(example_attempt$draft_year),
+    event_id == first(example_attempt$event_id),
+    attempt == first(example_attempt$attempt)
+  ) %>%
+  arrange(time)
+
+# Visualize individual turning segments
+ggplot(example_segments, aes(x = x, y = y)) +
+  geom_path(color = "gray70") +
+  geom_point(aes(color = factor(turn_id)), size = 3) +
+  scale_color_viridis_d(na.value = "gray70") +
+  coord_equal() +
+  labs(
+    title = "Individual Hoop Drill Turning Segments",
+    subtitle = paste("Player:", player_name),
+    x = "X Position (yards)",
+    y = "Y Position (yards)",
+    color = "Turn ID"
+  ) +
+  theme_minimal()
+```
+
+### Hoop Drill Agility Metrics
+```{r}
+# Calculate agility metrics for each drill attempt
+hoop_agility_attempts <- hoop_segments %>%
+  filter(s >= 2, !is.na(is_turning_smooth)) %>%
+  group_by(nfl_id, draft_year, event_id, attempt) %>%
+  summarise(
+    turning_speed = mean(s[turning]),
+
+    straight_speed = mean(s[!turning]),
+
+    median_turning_radius = median(
+      turning_radius_smooth[turning]
+    ),
+
+    mean_lateral_acceleration = mean(
+      lateral_acceleration_smooth[turning]
+    ),
+
+    speed_retention = turning_speed / straight_speed,
+
+    .groups = "drop"
+  )
+
+# Aggregate agility metrics for each player
+hoop_agility <- hoop_agility_attempts %>%
+  group_by(nfl_id, draft_year) %>%
+  summarise(
+    attempts = n(),
+
+    across(
+      c(
+        turning_speed,
+        median_turning_radius,
+        mean_lateral_acceleration,
+        speed_retention
+      ),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+
+    .groups = "drop"
+  ) %>%
+  left_join(
+    players %>% select(nfl_id, draft_year, display_name),
+    by = c("nfl_id", "draft_year")
+  ) %>%
+  relocate(display_name)
+
+View(hoop_agility)
+```
+
+### Hoop Drill Score Calculations
+```{r}
+# Standardize agility metrics and construct a composite score
+hoop_scores <- hoop_agility %>%
+  filter(
+    if_all(
+      c(turning_speed, median_turning_radius,
+        mean_lateral_acceleration, speed_retention),
+      is.finite
+    )
+  ) %>%
+  mutate(
+    z_speed = as.numeric(scale(turning_speed)),
+
+    z_radius = -as.numeric(scale(median_turning_radius)),
+
+    z_lateral = as.numeric(scale(mean_lateral_acceleration)),
+
+    z_retention = as.numeric(scale(speed_retention)),
+
+    # Combine standardized metrics
+    hoop_composite = (
+      z_speed + z_radius + z_lateral + z_retention
+    ) / 4,
+
+    # Convert composite score to a 0-100 percentile scale
+    hoop_score = percent_rank(hoop_composite) * 100
+  ) %>%
+  arrange(desc(hoop_score)) %>%
+  mutate(rank = min_rank(desc(hoop_score))) %>%
+  relocate(rank, display_name, hoop_score)
+
+View(hoop_scores)
+
+hoop_scores %>%
+  slice_head(n = 15) %>%
+  ggplot(aes(
+    x = reorder(display_name, hoop_score),
+    y = hoop_score
+  )) +
+  geom_col(fill = "steelblue") +
+  geom_text(
+    aes(label = round(hoop_score, 1)),
+    hjust = -0.2
+  ) +
+  coord_flip() +
+  scale_y_continuous(limits = c(0, 110)) +
+  labs(
+    title = "Top 15 Edge Rushers in Hoop Drill Agility",
+    subtitle = "Composite score based on four movement metrics",
+    x = NULL,
+    y = "Hoop Drill Agility Percentile"
+  ) +
+  theme_minimal()
+```
+
+
+### Four Bag Agility Drill
+### Extract Four Bag Tracking Data
+```{r}
+bag_tracking <- edge_tracking %>%
+  filter(str_detect(drill_name, "FOUR_BAG"))
+
+bag_tracking %>%
+  group_by(drill_name) %>%
+  summarise(players = n_distinct(nfl_id),
+    attempts = n_distinct(nfl_id, draft_year, event_id, attempt),
+    observations = n(),
+    .groups = "drop")
+```
+### Four Bag Detect Directional Change
+```{r}
+bag_segments <- bag_tracking %>%
+  filter(drill_name == "FOUR_BAG_AGILITY_DRILL") %>%
+  group_by(nfl_id, draft_year, event_id, attempt) %>%
+  arrange(time, .by_group = TRUE) %>%
+  mutate(# Account for direction wrapping around 360 degrees
+    raw_change = abs(dir - lag(dir)),
+    direction_change = pmin(raw_change, 360 - raw_change),
+    time_diff = as.numeric(difftime(time, lag(time), units = "secs")),
+
+    # Calculate and smooth angular velocity
+    angular_velocity = if_else(
+      time_diff > 0, direction_change / time_diff, NA_real_),
+    angular_velocity_smooth = zoo::rollmedian(
+      angular_velocity, k = 3, fill = NA, align = "center"),
+
+    # Detect continuous cutting segments
+    cutting = coalesce(s >= 1 & angular_velocity_smooth >= 90, FALSE),
+    new_cut = cutting & !lag(cutting, default = FALSE),
+    cut_id = if_else(cutting, cumsum(new_cut), NA_integer_)) %>%
+  ungroup()
+```
+### Four Bag Identify Primary Cuts
+```{r}
+# Summarize detected cutting segments
+bag_cut_summary <- bag_segments %>%
+  filter(!is.na(cut_id)) %>%
+  group_by(nfl_id, draft_year, event_id, attempt, cut_id) %>%
+  summarise(
+    total_direction_change = sum(angular_velocity_smooth * time_diff),
+    mean_x = mean(x),
+    mean_y = mean(y),
+    .groups = "drop"
+  )
+
+# Select one primary cut from each spatial region
+bag_primary_cuts <- bag_cut_summary %>%
+  mutate(
+    cut_region = case_when(
+      mean_x < 43.5 & mean_y >= 28 ~ "left",
+      mean_x >= 43.5 & mean_y >= 27.5 ~ "right",
+      TRUE ~ NA_character_)) %>%
+  filter(!is.na(cut_region)) %>%
+  group_by(nfl_id, draft_year, event_id, attempt, cut_region) %>%
+  slice_max(total_direction_change, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+# Verify that each player has two primary cuts
+bag_segments %>%
+  distinct(nfl_id, draft_year) %>%
+  left_join(bag_primary_cuts %>%
+      count(nfl_id, draft_year, name = "primary_cuts"),
+    by = c("nfl_id", "draft_year")) %>%
+  mutate(primary_cuts = replace_na(primary_cuts, 0)) %>%
+  count(primary_cuts, name = "players")
+```
+### Four Bag Calculate Cutting Mechanics
+```{r}
+# Calculate speed changes before and after each observation
+bag_mechanics <- bag_segments %>%
+  group_by(nfl_id, draft_year, event_id, attempt) %>%
+  arrange(time, .by_group = TRUE) %>%
+  mutate(pre_cut_deceleration = (lag(s, 3) - s) /
+      as.numeric(difftime(time, lag(time, 3), units = "secs")),
+
+    post_cut_acceleration = (lead(s, 3) - s) /
+      as.numeric(difftime(lead(time, 3), time, units = "secs"))) %>%
+  ungroup()
+
+# Calculate movement metrics for each primary cut
+bag_cut_metrics <- bag_mechanics %>%
+  inner_join(bag_primary_cuts %>%
+      select(nfl_id, draft_year, event_id, attempt, cut_id, cut_region),
+    by = c("nfl_id", "draft_year", "event_id", "attempt", "cut_id")) %>%
+  group_by(nfl_id, draft_year, event_id, attempt, cut_id, cut_region) %>%
+  arrange(time, .by_group = TRUE) %>%
+  summarise(cutting_speed = mean(s, na.rm = TRUE),
+    braking_ability = first(pre_cut_deceleration),
+    reacceleration = last(post_cut_acceleration),
+    cut_duration = sum(time_diff, na.rm = TRUE),
+    cut_angle = sum(angular_velocity_smooth * time_diff, na.rm = TRUE),
+
+    # Normalize transition duration to a 90-degree cut
+    transition_time = cut_duration * 90 / cut_angle,
+    .groups = "drop")
+```
+
+### Four Bag Player Level Agility Metrics
+```{r}
+bag_agility <- bag_cut_metrics %>%
+  group_by(nfl_id, draft_year) %>%
+  summarise(cuts = n(),
+    across(
+      c(cutting_speed, braking_ability, reacceleration, transition_time),
+      mean),
+    .groups = "drop") %>%
+  left_join(players %>% select(nfl_id, draft_year, display_name),
+    by = c("nfl_id", "draft_year")) %>%
+  relocate(display_name)
+
+summary(bag_agility)
+
+# Examine correlations between agility metrics
+bag_metrics <- bag_agility %>%
+  select(cutting_speed, braking_ability, reacceleration, transition_time)
+
+bag_correlations <- cor(bag_metrics, use = "pairwise.complete.obs")
+
+round(bag_correlations, 2)
+```
+### Four Bag Change of Direction Composite Score
+```{r}
+bag_scores <- bag_agility %>%
+  filter(if_all(c(cutting_speed, reacceleration, transition_time), is.finite)) %>%
+  mutate(z_cutting_speed = as.numeric(scale(cutting_speed)),
+    z_reacceleration = as.numeric(scale(reacceleration)),
+    z_transition = -as.numeric(scale(transition_time)),
+
+    bag_composite = (z_cutting_speed + z_reacceleration + z_transition) / 3,
+    bag_score = percent_rank(bag_composite) * 100,
+    rank = min_rank(desc(bag_score))) %>%
+  arrange(rank) %>%
+  relocate(rank, display_name, bag_score)
+
+View(bag_scores)
+
+bag_scores %>%
+  slice_head(n = 15) %>%
+  ggplot(aes(x = reorder(display_name, bag_score), y = bag_score)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(title = "Top 15 Edge Rushers in Change-of-Direction Ability",
+    subtitle = "Four Bag Agility Drill Composite Score",
+    x = NULL,
+    y = "Change-of-Direction Percentile") +
+  theme_minimal()
+```
+### Four Bag Comparison to Short Hoop 
+```{r}
+# Combine Hoop and Four Bag scores
+agility_comparison <- hoop_scores %>%
+  select(nfl_id, draft_year, display_name, hoop_score, hoop_composite) %>%
+  inner_join(bag_scores %>%
+      select(nfl_id, draft_year, bag_score, bag_composite),
+    by = c("nfl_id", "draft_year"))
+
+# Compare the two composite scores
+cor(agility_comparison$hoop_composite, agility_comparison$bag_composite)
+
+# Visualize contrasting athletic profiles
+ggplot(agility_comparison, aes(x = hoop_score, y = bag_score)) +
+  geom_vline(xintercept = 50, linetype = "dashed") +
+  geom_hline(yintercept = 50, linetype = "dashed") +
+  geom_point(color = "steelblue", size = 3) +
+  ggrepel::geom_text_repel(aes(label = display_name), size = 2.5) +
+  labs(title = "Bending vs. Change-of-Direction Ability",
+    x = "Bending Percentile",
+    y = "Change-of-Direction Percentile") +
+  theme_minimal()
+```
+### Front Start Wave and Lateral Reaction Drill
+
+```{r wave-velocity}
+# Extract the primary drill and calculate directional velocities
+wave_velocity <- edge_tracking %>%
+  filter(drill_name == "FRONT_START_WAVE_DRILL_AND_LATERAL_REACTION") %>%
+  group_by(nfl_id, draft_year, event_id, attempt) %>%
+  arrange(time, .by_group = TRUE) %>%
+  mutate(
+    time_diff = as.numeric(difftime(time, lag(time), units = "secs")),
+    vx = if_else(time_diff > 0, (x - lag(x)) / time_diff, NA_real_),
+    vy = if_else(time_diff > 0, (y - lag(y)) / time_diff, NA_real_)
+  ) %>%
+  ungroup()
+```
+
+```{r wave-phase-detection}
+# Separate lateral movements from the final sprint
+wave_phases <- wave_velocity %>%
+  group_by(nfl_id, draft_year, event_id, attempt) %>%
+  arrange(time, .by_group = TRUE) %>%
+  mutate(
+    frame = row_number(),
+    vx_smooth = zoo::rollmedian(vx, k = 3, fill = NA),
+
+    # Locate the final sustained forward movement
+    last_nonpositive = max(
+      c(0L, frame[!is.na(vx_smooth) & vx_smooth <= 0])
+    ),
+    final_forward = frame > last_nonpositive & !is.na(vx_smooth),
+
+    # Require at least 0.5 seconds and a velocity of 3 yd/s
+    valid_sprint = sum(time_diff[final_forward], na.rm = TRUE) >= 0.5 &
+      any(vx_smooth[final_forward] >= 3),
+
+    sprint_started = if_else(
+      valid_sprint, frame > last_nonpositive, NA
+    ),
+    lateral_phase = !sprint_started
+  ) %>%
+  ungroup()
+
+# Check phase detection coverage
+wave_phases %>%
+  distinct(nfl_id, draft_year, valid_sprint) %>%
+  count(valid_sprint)
+```
+
+```{r wave-phase-validation, fig.width=10, fig.height=7}
+# Select six example players
+wave_sample <- wave_velocity %>%
+  distinct(nfl_id, draft_year) %>%
+  slice_head(n = 6)
+
+# Visualize phase separation
+wave_phases %>%
+  semi_join(wave_sample, by = c("nfl_id", "draft_year")) %>%
+  left_join(
+    players %>% select(nfl_id, draft_year, display_name),
+    by = c("nfl_id", "draft_year")
+  ) %>%
+  arrange(nfl_id, time) %>%
+  ggplot(aes(x = x, y = y)) +
+  geom_path(color = "gray70") +
+  geom_point(aes(color = lateral_phase), size = 0.8) +
+  scale_color_manual(
+    values = c("TRUE" = "steelblue", "FALSE" = "gray70"),
+    breaks = c("TRUE", "FALSE"),
+    labels = c("Lateral phase", "Final sprint")
+  ) +
+  facet_wrap(~ display_name, ncol = 3) +
+  coord_equal() +
+  labs(
+    title = "Wave Drill Phase Detection",
+    x = "X Position (yards)",
+    y = "Y Position (yards)",
+    color = "Movement phase"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+```{r wave-lateral-mechanics}
+# Calculate lateral movement mechanics
+wave_lateral <- wave_phases %>%
+  filter(valid_sprint, lateral_phase) %>%
+  group_by(nfl_id, draft_year, event_id, attempt) %>%
+  arrange(time, .by_group = TRUE) %>%
+  mutate(
+    vy_smooth = zoo::rollmedian(vy, k = 3, fill = NA),
+    lateral_speed = abs(vy_smooth),
+    lateral_acceleration = 
+      (lateral_speed - lag(lateral_speed)) / time_diff,
+
+    # Identify predominantly lateral movement
+    active_lateral = coalesce(
+      lateral_speed >= 1 & lateral_speed >= abs(vx_smooth),
+      FALSE
+    )
+  ) %>%
+  ungroup()
+```
+
+```{r wave-reversals}
+# Detect changes between opposite lateral directions
+wave_reversals <- wave_lateral %>%
+  group_by(nfl_id, draft_year, event_id, attempt) %>%
+  arrange(time, .by_group = TRUE) %>%
+  mutate(
+    lateral_direction = case_when(
+      vy_smooth >= 1 ~ 1L,
+      vy_smooth <= -1 ~ -1L,
+      TRUE ~ NA_integer_
+    )
+  ) %>%
+  filter(!is.na(lateral_direction)) %>%
+  mutate(
+    reversal = lateral_direction != lag(lateral_direction),
+    reversal_time = as.numeric(
+      difftime(time, lag(time), units = "secs")
+    )
+  ) %>%
+  filter(reversal) %>%
+  ungroup()
+
+# Retain direct reversals lasting no more than one second
+wave_reversal_metrics <- wave_reversals %>%
+  filter(reversal_time <= 1) %>%
+  group_by(nfl_id, draft_year) %>%
+  summarise(
+    reversals = n(),
+    reversal_time = mean(reversal_time),
+    .groups = "drop"
+  )
+```
+
+```{r wave-agility-metrics}
+# Calculate and combine player-level lateral agility metrics
+wave_agility <- wave_lateral %>%
+  filter(active_lateral) %>%
+  group_by(nfl_id, draft_year) %>%
+  summarise(
+    lateral_speed = mean(lateral_speed, na.rm = TRUE),
+    lateral_acceleration = mean(
+      lateral_acceleration[
+        is.finite(lateral_acceleration) & lateral_acceleration > 0
+      ]
+    ),
+    .groups = "drop"
+  ) %>%
+  left_join(wave_reversal_metrics,
+    by = c("nfl_id", "draft_year")
+  ) %>%
+  left_join(
+    players %>% select(nfl_id, draft_year, display_name),
+    by = c("nfl_id", "draft_year")
+  ) %>%
+  relocate(display_name)
+
+summary(wave_agility)
+
+# Examine correlations between metrics
+wave_agility %>%
+  select(lateral_speed, lateral_acceleration, reversal_time) %>%
+  cor(use = "pairwise.complete.obs") %>%
+  round(2)
+```
+
+```{r wave-agility-score}
+# Standardize metrics and calculate the lateral agility score
+wave_scores <- wave_agility %>%
+  filter(if_all(
+    c(lateral_speed, lateral_acceleration, reversal_time),
+    is.finite
+  )) %>%
+  mutate(
+    z_speed = as.numeric(scale(lateral_speed)),
+    z_acceleration = as.numeric(scale(lateral_acceleration)),
+    z_reversal = -as.numeric(scale(reversal_time)),
+
+    wave_composite = 
+      (z_speed + z_acceleration + z_reversal) / 3,
+
+    wave_score = percent_rank(wave_composite) * 100
+  ) %>%
+  arrange(desc(wave_score)) %>%
+  mutate(rank = min_rank(desc(wave_score))) %>%
+  relocate(rank, display_name, wave_score)
+```
+
+```{r wave-rankings}
+# Visualize the top 15 players
+wave_scores %>%
+  slice_head(n = 15) %>%
+  ggplot(aes(
+    x = reorder(display_name, wave_score),
+    y = wave_score
+  )) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Top 15 Edge Rushers by Lateral Agility",
+    x = NULL,
+    y = "Lateral Agility Percentile"
+  ) +
+  theme_minimal()
+```
+
+### Aggregated Agility Score
+
+```{r combine-agility-metrics}
+agility_profiles <- edge_players %>%
+  select(nfl_id, draft_year, display_name) %>%
+  left_join(
+    hoop_scores %>%
+      select(nfl_id, draft_year, hoop_composite, hoop_score),
+    by = c("nfl_id", "draft_year")
+  ) %>%
+  left_join(
+    bag_scores %>%
+      select(nfl_id, draft_year, bag_composite, bag_score),
+    by = c("nfl_id", "draft_year")
+  ) %>%
+  left_join(
+    wave_scores %>%
+      select(nfl_id, draft_year, wave_composite, wave_score),
+    by = c("nfl_id", "draft_year")
+  ) %>%
+  mutate(
+    drills_completed = rowSums(
+      !is.na(pick(hoop_composite, bag_composite, wave_composite))
+    )
+  )
+
+agility_profiles %>%
+  count(drills_completed)
+```
+```{r agility-correlations}
+agility_profiles %>%
+  filter(drills_completed == 3) %>%
+  select(hoop_composite, bag_composite, wave_composite) %>%
+  cor() %>%
+  round(3)
+```
+```{r overall-agility-score}
+agility_scores <- agility_profiles %>%
+  mutate(
+    z_bending = as.numeric(scale(hoop_composite)),
+    z_cod = as.numeric(scale(bag_composite)),
+    z_lateral = as.numeric(scale(wave_composite)),
+
+    agility_composite =
+      (z_bending + z_cod + z_lateral) / 3,
+
+    agility_score = percent_rank(agility_composite) * 100,
+    rank = min_rank(desc(agility_score))
+  ) %>%
+  arrange(rank) %>%
+  relocate(
+    rank, display_name, agility_score,
+    hoop_score, bag_score, wave_score
+  )
+
+View(agility_scores)
+```
+
+```{r overall-agility-rankings}
+agility_scores %>%
+  filter(!is.na(agility_score)) %>%
+  slice_head(n = 15) %>%
+  ggplot(aes(
+    x = reorder(display_name, agility_score),
+    y = agility_score
+  )) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Top 15 Edge Rushers by Overall Agility",
+    x = NULL,
+    y = "Overall Agility Percentile"
+  ) +
+  theme_minimal()
+```
+```{r agility-profiles, fig.width=9, fig.height=7}
+agility_scores %>%
+  filter(!is.na(agility_score)) %>%
+  slice_head(n = 15) %>%
+  mutate(
+    display_name = reorder(display_name, agility_score)
+  ) %>%
+  select(display_name, hoop_score, bag_score, wave_score) %>%
+  pivot_longer(
+    cols = -display_name,
+    names_to = "dimension",
+    values_to = "percentile"
+  ) %>%
+  mutate(
+    dimension = factor(
+      dimension,
+      levels = c("hoop_score", "bag_score", "wave_score"),
+      labels = c("Bending", "Change of Direction", "Lateral Agility")
+    )
+  ) %>%
+  ggplot(aes(x = dimension, y = display_name, fill = percentile)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = round(percentile, 1)), size = 3.5) +
+  scale_fill_gradient2(
+    low = "tomato",
+    mid = "white",
+    high = "steelblue",
+    midpoint = 50,
+    limits = c(0, 100)
+  ) +
+  labs(
+    title = "Agility Profiles of the Top 15 Edge Rushers",
+    x = NULL,
+    y = NULL,
+    fill = "Percentile"
+  ) +
+  theme_minimal() +
+  theme(panel.grid = element_blank())
+```
+
+
+
+
 
 # Acceleration Analysis and Speed Analysis
 
